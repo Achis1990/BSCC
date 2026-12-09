@@ -14,6 +14,8 @@ DB_PATH = DATA_DIR / "bscc.sqlite3"
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///" + str(DB_PATH))
 # 内部服务间调用令牌，用于雷同检测等内部接口鉴权；为空时内部接口不可用。
 INTERNAL_TOKEN = os.getenv("BSCC_INTERNAL_TOKEN", "")
+# 本地开发可关闭“支付宝优惠订单过期关单”后台任务，避免数据库网络抖动时反复刷错误日志。
+DISABLE_PROMO_WORKER = os.getenv("BSCC_DISABLE_PROMO_WORKER", "").strip().lower() in {"1", "true", "yes"}
 
 DEFAULT_SETTINGS = {
     "price_per_b_file_cents": "1000",

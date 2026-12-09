@@ -10,6 +10,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.routers import admin, internal, orders, support, tasks
 from app.database import init_db
+from app.config import DISABLE_PROMO_WORKER
 from app.services.orders import close_recent_expired_alipay_offers
 
 
@@ -34,15 +35,19 @@ app.add_middleware(
 @app.on_event("startup")
 async def on_startup() -> None:
     init_db()
-    app.state.promo_expiry_worker = asyncio.create_task(close_expired_offers())
+    # 本地开发或未接入支付宝时可关闭该后台任务，避免数据库网络抖动反复打印错误。
+    app.state.promo_expiry_worker = None
+    if not DISABLE_PROMO_WORKER:
+        app.state.promo_expiry_worker = asyncio.create_task(close_expired_offers())
 
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
     worker = app.state.promo_expiry_worker
-    worker.cancel()
-    with suppress(asyncio.CancelledError):
-        await worker
+    if worker is not None:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
 
 
 async def close_expired_offers() -> None:
