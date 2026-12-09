@@ -96,6 +96,11 @@ CREATE TABLE IF NOT EXISTS compare_results (
   keyword_hit_count INTEGER NOT NULL DEFAULT 0,
   matched_sentence_count INTEGER NOT NULL DEFAULT 0,
   matched_paragraph_count INTEGER NOT NULL DEFAULT 0,
+  raw_total_similarity REAL,
+  boilerplate_similarity REAL NOT NULL DEFAULT 0,
+  boilerplate_match_count INTEGER NOT NULL DEFAULT 0,
+  reference_char_ratio REAL NOT NULL DEFAULT 0,
+  adjusted_char_total INTEGER,
   preview_json_path TEXT,
   detail_json_path TEXT,
   error_message TEXT,
@@ -117,6 +122,7 @@ CREATE TABLE IF NOT EXISTS matched_segments (
   b_position_json TEXT NOT NULL,
   a_char_count INTEGER NOT NULL DEFAULT 0,
   is_preview INTEGER NOT NULL DEFAULT 0,
+  is_boilerplate INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   FOREIGN KEY (compare_result_id) REFERENCES compare_results(id)
 );
@@ -253,11 +259,11 @@ class MySQLConnection:
 def connect():
     if DATABASE_URL.startswith("mysql"):
         import pymysql
-        from urllib.parse import urlparse
+        from urllib.parse import unquote, urlparse
         parsed = urlparse(DATABASE_URL)
         conn = pymysql.connect(host=parsed.hostname or "localhost", port=parsed.port or 3306,
-                               user=parsed.username, password=parsed.password or "",
-                               database=parsed.path.lstrip("/"), charset="utf8mb4",
+                               user=unquote(parsed.username or ""), password=unquote(parsed.password or ""),
+                               database=unquote(parsed.path.lstrip("/")), charset="utf8mb4",
                                cursorclass=pymysql.cursors.DictCursor, autocommit=False)
         return MySQLConnection(conn)
     conn = sqlite3.connect(DB_PATH)
@@ -314,6 +320,13 @@ def init_db() -> None:
         _ensure_column(conn, "tasks", "notify_authorized_at", "TEXT")
         _ensure_column(conn, "tasks", "notify_sent_at", "TEXT")
         _ensure_column(conn, "tasks", "notify_unionid", "TEXT")
+        # 招标文件剔除：保留原始相似度与招标原文重复占比，旧任务为空即按未启用处理
+        _ensure_column(conn, "compare_results", "raw_total_similarity", "REAL")
+        _ensure_column(conn, "compare_results", "boilerplate_similarity", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(conn, "compare_results", "boilerplate_match_count", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "compare_results", "reference_char_ratio", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(conn, "compare_results", "adjusted_char_total", "INTEGER")
+        _ensure_column(conn, "matched_segments", "is_boilerplate", "INTEGER NOT NULL DEFAULT 0")
         # 扫码绑定：不带 unionid（微信开放平台）时，用小程序 openid 直连服务号 openid
         _ensure_column(conn, "mp_followers", "mini_openid", "TEXT")
         for key, value in DEFAULT_SETTINGS.items():
@@ -332,9 +345,9 @@ def init_db() -> None:
 def _ensure_column(conn: sqlite3.Connection, table_name: str, column_name: str, column_definition: str) -> None:
     if DATABASE_URL.startswith("mysql"):
         # MySQL 无 PRAGMA，经 information_schema 判断后再 ALTER；TEXT 不支持 DEFAULT，统一换成 VARCHAR(255)
-        from urllib.parse import urlparse
+        from urllib.parse import unquote, urlparse
 
-        db_name = urlparse(DATABASE_URL).path.lstrip("/")
+        db_name = unquote(urlparse(DATABASE_URL).path.lstrip("/"))
         row = conn.execute(
             "SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS "
             "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?",

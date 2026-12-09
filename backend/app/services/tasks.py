@@ -1,11 +1,16 @@
+import hashlib
 import json
+import logging
 import secrets
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from fastapi import BackgroundTasks, UploadFile
 
 from app.database import db_session
+from app.services import reference_cache
+from app.services.evidence import EVIDENCE_MIN_CHARS, build_evidence_view, paginate_evidence
 from app.services.parser import (
     ERROR_MESSAGES,
     assert_readable_pdf,
@@ -14,10 +19,18 @@ from app.services.parser import (
     parse_keywords,
     write_parsed_files,
 )
-from app.services.similarity import compare_documents, write_result_files
+from app.services.similarity import (
+    apply_reference_filter,
+    build_reference_matcher,
+    compare_documents,
+    write_result_files,
+)
 from app.services.storage import save_upload, task_storage_dir
 from app.services.wechat_notify import notify_task_finished
 from app.utils.time import days_from_now_iso, now, now_iso
+
+
+logger = logging.getLogger("bscc.tasks")
 
 
 def make_no(prefix: str) -> str:
@@ -32,16 +45,21 @@ async def create_task(
     background_tasks: BackgroundTasks | None = None,
     notify_openid: str | None = None,
     notify_unionid: str | None = None,
+    tender_files: list[UploadFile] | None = None,
+    internal: bool = False,
 ) -> dict[str, Any]:
+    """创建查重任务，内部任务跳过 C 端付费解锁。"""
     if not b_files or len(b_files) > 10:
         raise ValueError("VALIDATION_ERROR:B 文件数量必须为 1 至 10 份")
     task_no = make_no("T")
     mode = "single" if len(b_files) == 1 else "multi"
+    logger.info("创建查重任务 task_no=%s, mode=%s, b_file_count=%d, tender_file_count=%d, internal=%s",
+                task_no, mode, len(b_files), len(tender_files or []), internal)
     with db_session() as conn:
         preview_limit = int(_setting(conn, "preview_segment_limit", "3"))
         retention_days = int(_setting(conn, "result_retention_days", "7"))
         free_b_file_limit = max(1, min(int(_setting(conn, "free_b_file_limit", "1")), 10))
-        payment_required = len(b_files) > free_b_file_limit
+        payment_required = (not internal) and len(b_files) > free_b_file_limit
         conn.execute(
             """
             INSERT INTO tasks (
@@ -72,7 +90,7 @@ async def create_task(
         task_id = conn.execute("SELECT id FROM tasks WHERE task_no = ?", (task_no,)).fetchone()["id"]
 
     try:
-        await _save_task_files(task_no, task_id, a_file, b_files)
+        await _save_task_files(task_no, task_id, a_file, b_files, tender_files)
         _preflight_uploads(task_no, task_id)
         if background_tasks:
             background_tasks.add_task(process_task_safely, task_no)
@@ -91,9 +109,23 @@ def process_task_safely(task_no: str) -> None:
     try:
         process_task(task_no)
     except Exception as exc:
+        logger.exception("查重任务处理失败 task_no=%s", task_no)
         _mark_task_failed(task_no, str(exc))
         # 后台处理失败时用户大概率已离开，补发「查重异常」通知
         _notify_finished(task_no, "failed")
+
+
+def _reference_matcher(reference_rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """合并多个招标文件解析结果并构建统一 matcher，按合并内容哈希复用缓存。"""
+    blocks: list[dict[str, Any]] = []
+    for row in sorted(reference_rows, key=lambda item: item["id"]):
+        blocks.extend(load_parsed_json(row["parsed_json_path"]).get("blocks", []))
+    if not blocks:
+        return None
+    digest = reference_cache.bytes_digest(
+        json.dumps(blocks, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    )
+    return reference_cache.get_or_build(digest, lambda: build_reference_matcher({"blocks": blocks}))
 
 
 def process_task(task_no: str) -> None:
@@ -130,6 +162,18 @@ def process_task(task_no: str) -> None:
             b_failure = next((f for f in failures if f["role"] == "B"), None)
             raise ValueError(_parse_failure_error("对比文件", b_failure))
 
+        # 招标文件（可选，可多个）：上传后用于剔除标书照抄的招标原文。
+        # 使用解析后的文件行，parsed_json_path 在解析阶段才会写入。
+        reference_rows = [parsed_by_id[row["id"]] for row in file_rows if row["role"] == "R" and row["id"] in parsed_by_id]
+        reference_matcher = None
+        if reference_rows:
+            reference_failure = next((f for f in failures if f["role"] == "R"), None)
+            if reference_failure is not None:
+                raise ValueError(_parse_failure_error("招标文件", reference_failure))
+            reference_matcher = _reference_matcher(reference_rows)
+            if reference_matcher is None or len(reference_matcher["joined"]) < 50:
+                raise ValueError("PARSE_FAILED:招标文件未提取到可用文字，无法剔除重复内容，请上传可复制文本的招标文件")
+
         _update_task(conn, task["id"], status="checking", progress=60)
         keywords = parse_keywords(task["keyword_text"])
         a_doc = load_parsed_json(a_file["parsed_json_path"])
@@ -143,6 +187,8 @@ def process_task(task_no: str) -> None:
                 keywords,
                 task["preview_limit"],
             )
+            if reference_matcher is not None:
+                result = apply_reference_filter(result, reference_matcher, a_doc)
             _save_compare_result(conn, task, a_file, b_file, a_doc, b_doc, result)
 
         target_status = "awaiting_payment" if task["unlock_status"] == "locked" else "completed"
@@ -186,6 +232,10 @@ def get_summary(task_no: str) -> dict[str, Any]:
         if not task:
             raise ValueError("TASK_NOT_FOUND")
         a_file = conn.execute("SELECT id, original_name FROM task_files WHERE task_id = ? AND role = 'A'", (task["id"],)).fetchone()
+        reference_files = conn.execute(
+            "SELECT id, original_name FROM task_files WHERE task_id = ? AND role = 'R' ORDER BY id",
+            (task["id"],),
+        ).fetchall()
         rows = conn.execute(
             """
             SELECT cr.*, tf.original_name AS b_file_name,
@@ -206,6 +256,7 @@ def get_summary(task_no: str) -> dict[str, Any]:
             "unlock_status": task["unlock_status"],
             "b_file_count": task["b_file_count"],
             "a_file": {"id": a_file["id"], "name": a_file["original_name"]} if a_file else None,
+            "reference_files": [{"id": row["id"], "name": row["original_name"]} for row in reference_files],
             "results": [
                 {
                     "compare_result_id": row["id"],
@@ -223,6 +274,11 @@ def get_summary(task_no: str) -> dict[str, Any]:
                     "exact_count": row["exact_count"],
                     "rewrite_count": row["rewrite_count"],
                     "semantic_count": row["semantic_count"],
+                    "raw_total_similarity": row["raw_total_similarity"],
+                    "boilerplate_similarity": row["boilerplate_similarity"] or 0,
+                    "boilerplate_match_count": row["boilerplate_match_count"] or 0,
+                    "reference_char_ratio": row["reference_char_ratio"] or 0,
+                    "adjusted_char_total": row["adjusted_char_total"],
                 }
                 for row in rows
             ],
@@ -281,6 +337,181 @@ def get_detail(
         return result
 
 
+def get_evidence(
+    task_no: str,
+    compare_result_id: int,
+    *,
+    min_chars: int = EVIDENCE_MIN_CHARS,
+    types: list[str] | None = None,
+    include_short: bool = False,
+    offset: int = 0,
+    limit: int = 20,
+    internal: bool = False,
+) -> dict[str, Any]:
+    """证据视图：过滤短片段、合并重复、按信息量排序后分页返回。
+
+    只改变展示口径，不参与相似度计算；剔除后的百分比仍来自引擎的完整匹配。
+    """
+    logger.info("获取雷同证据 task_no=%s, compare_result_id=%d, min_chars=%d, limit=%d, internal=%s",
+                task_no, compare_result_id, min_chars, limit, internal)
+    with db_session() as conn:
+        task, compare_row = _require_compare_in_task(conn, task_no, compare_result_id)
+        if not internal and task["unlock_status"] == "locked":
+            raise PermissionError("ORDER_NOT_PAID")
+        detail = json.loads(Path(compare_row["detail_json_path"]).read_text(encoding="utf-8"))
+    view = build_evidence_view(
+        detail["matches"], min_chars=min_chars, types=types, include_short=include_short
+    )
+    return {"compare_result_id": compare_result_id, **paginate_evidence(view, offset=offset, limit=limit)}
+
+
+def _make_upload(filename: str, data: bytes) -> UploadFile:
+    """从内存字节构造可重复读取的 UploadFile，供批量两两查重复用同一文件。"""
+    return UploadFile(
+        file=BytesIO(data),
+        filename=filename,
+        headers={"content-type": "application/octet-stream"},
+    )
+
+
+async def create_pairwise(
+    bidder_files: list[UploadFile],
+    tender_files: list[UploadFile] | None,
+    keywords: str | None,
+    background_tasks: BackgroundTasks | None = None,
+) -> dict[str, Any]:
+    """N 家投标人两两比对：每家都作为 A，与其余每家比对一次。
+
+    无状态：只负责拆任务并返回映射，批次归属、持久化与进度聚合由调用方负责。
+    共发起 N 个任务、覆盖 N(N-1) 组有向组合。
+    """
+    if not 2 <= len(bidder_files) <= 10:
+        raise ValueError("VALIDATION_ERROR:投标文件必须为 2 至 10 份")
+
+    # 先读入内存，保证同一份文件可以被复用到不同任务（作为 A 或 B）。
+    bidder_payloads = [(upload.filename or "", await upload.read()) for upload in bidder_files]
+    tender_payloads = [(upload.filename or "", await upload.read()) for upload in (tender_files or [])]
+    names = [name for name, _ in bidder_payloads]
+    logger.info("开始批量两两查重 bidder_count=%d, tender_file_count=%d",
+                len(names), len(tender_payloads))
+
+    tasks_result: list[dict[str, Any]] = []
+    pairs: list[dict[str, Any]] = []
+    for index, (name, data) in enumerate(bidder_payloads):
+        b_names = [other_name for other_index, (other_name, _) in enumerate(bidder_payloads) if other_index != index]
+        b_uploads = [
+            _make_upload(other_name, other_data)
+            for other_index, (other_name, other_data) in enumerate(bidder_payloads)
+            if other_index != index
+        ]
+        tender_uploads = [_make_upload(t_name, t_data) for t_name, t_data in tender_payloads]
+        entry: dict[str, Any] = {"a_name": name, "b_names": b_names, "task_no": None, "error": None}
+        try:
+            created = await create_task(
+                _make_upload(name, data),
+                b_uploads,
+                keywords,
+                background_tasks,
+                None,
+                None,
+                tender_uploads,
+                internal=True,
+            )
+            entry["task_no"] = created.get("task_no")
+        except Exception as exc:
+            entry["error"] = str(exc)
+            logger.error("批量两两查重单家任务创建失败 a_name=%s, error=%s", name, exc)
+        tasks_result.append(entry)
+        if entry["task_no"]:
+            for b_name in b_names:
+                pairs.append({"a_name": name, "b_name": b_name, "task_no": entry["task_no"]})
+
+    result = {
+        "bidders": names,
+        "tender_files": [name for name, _ in tender_payloads],
+        "pair_total": len(names) * (len(names) - 1),
+        "failed_task_count": sum(1 for item in tasks_result if item["error"]),
+        "pairs": pairs,
+        "tasks": tasks_result,
+    }
+    logger.info("批量两两查重创建完成 pair_total=%d, failed_task_count=%d",
+                result["pair_total"], result["failed_task_count"])
+    return result
+
+
+def summarize_tasks(task_nos: list[str]) -> dict[str, Any]:
+    """无状态批量查询：按任务号返回每对的剔除后/原始相似度与结果编号。"""
+    if not 1 <= len(task_nos) <= 10:
+        raise ValueError("VALIDATION_ERROR:一次最多查询 10 个任务")
+    logger.info("批量聚合雷同结果 task_count=%d", len(task_nos))
+    tasks_result: list[dict[str, Any]] = []
+    pairs: list[dict[str, Any]] = []
+    for task_no in task_nos:
+        try:
+            summary = get_summary(task_no)
+        except ValueError as exc:
+            tasks_result.append({"task_no": task_no, "status": "unavailable", "error": str(exc)})
+            continue
+        try:
+            progress = get_status(task_no).get("progress")
+        except ValueError:
+            progress = None
+        a_name = (summary.get("a_file") or {}).get("name")
+        rows = summary.get("results") or []
+        for row in rows:
+            pairs.append({
+                "task_no": task_no,
+                "a_name": a_name,
+                "b_name": row.get("b_file_name"),
+                "compare_result_id": row.get("compare_result_id"),
+                "adjusted_similarity": row.get("total_similarity"),
+                "raw_similarity": row.get("raw_total_similarity"),
+                "boilerplate_match_count": row.get("boilerplate_match_count"),
+                "a_valid_chars": row.get("adjusted_char_total"),
+                "matched_chars": (
+                    round(row["total_similarity"] * row["adjusted_char_total"])
+                    if row.get("adjusted_char_total")
+                    else None
+                ),
+            })
+        tasks_result.append({
+            "task_no": task_no,
+            "a_name": a_name,
+            "status": summary.get("status"),
+            "progress": progress,
+            "result_count": len(rows),
+        })
+    done = sum(1 for pair in pairs if pair["compare_result_id"] is not None)
+    failed = any(item["status"] in {"failed", "unavailable"} for item in tasks_result)
+    overall = "completed" if pairs and done == len(pairs) else ("partial" if failed else "running")
+    result = {
+        "status": overall,
+        "pair_total": len(pairs),
+        "pair_done": done,
+        "pairs": pairs,
+        "tasks": tasks_result,
+    }
+    logger.info("批量聚合雷同结果完成 status=%s, pair_done=%d, pair_total=%d",
+                overall, done, len(pairs))
+    return result
+
+
+def batch_status(task_nos: list[str]) -> dict[str, Any]:
+    """批量查询任务状态，单个任务失败不中断整体请求。"""
+    if not 1 <= len(task_nos) <= 10:
+        raise ValueError("VALIDATION_ERROR:一次最多查询 10 个任务")
+    logger.info("批量查询任务状态 task_count=%d", len(task_nos))
+    items: list[dict[str, Any]] = []
+    for task_no in task_nos:
+        try:
+            items.append(get_status(task_no))
+        except ValueError as exc:
+            message = _human_message(str(exc)) or str(exc)
+            items.append({"task_no": task_no, "error": {"code": str(exc).partition(":")[0], "message": message}})
+    logger.info("批量查询任务状态完成 count=%d", len(items))
+    return {"items": items}
+
+
 def _page_info(total: int, offset: int, limit: int | None) -> dict[str, int | None]:
     next_offset = offset + limit if limit is not None and offset + limit < total else None
     return {"offset": offset, "limit": limit, "total": total, "next_offset": next_offset}
@@ -324,8 +555,17 @@ def recover(task_no: str | None, order_no: str | None, contact: str | None) -> d
         }
 
 
-async def _save_task_files(task_no: str, task_id: int, a_file: UploadFile, b_files: list[UploadFile]) -> None:
+async def _save_task_files(
+    task_no: str,
+    task_id: int,
+    a_file: UploadFile,
+    b_files: list[UploadFile],
+    tender_files: list[UploadFile] | None = None,
+) -> None:
     with db_session() as conn:
+        for index, upload in enumerate(tender_files or [], start=1):
+            path, size = await save_upload(task_no, "R", upload, index)
+            _insert_file(conn, task_id, "R", upload, path, size)
         a_path, a_size = await save_upload(task_no, "A", a_file)
         _insert_file(conn, task_id, "A", a_file, a_path, a_size)
         for index, upload in enumerate(b_files, start=1):
@@ -439,7 +679,7 @@ def _preflight_uploads(task_no: str, task_id: int) -> None:
                     "UPDATE task_files SET parse_status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
                     (str(exc), now_iso(), file_row["id"]),
                 )
-            label = "主标书" if file_row["role"] == "A" else "对比文件"
+            label = {"A": "主标书", "R": "招标文件"}.get(file_row["role"], "对比文件")
             reason = _human_message(str(exc)) or "不支持该 PDF 文件"
             code = str(exc).partition(":")[0]
             if code not in {"SCAN_PDF_NOT_SUPPORTED", "PDF_INVALID", "TXT_ENCODING_INVALID"}:
@@ -462,9 +702,10 @@ def _save_compare_result(conn, task, a_file, b_file, a_doc, b_doc, result: dict[
           task_id, a_file_id, b_file_id, status, total_similarity, exact_similarity,
           rewrite_similarity, semantic_similarity, sentence_similarity, paragraph_similarity,
           format_similarity, metadata_similarity, keyword_hit_count, matched_sentence_count,
-          matched_paragraph_count, created_at, updated_at
+          matched_paragraph_count, raw_total_similarity, boilerplate_similarity,
+          boilerplate_match_count, reference_char_ratio, adjusted_char_total, created_at, updated_at
         )
-        VALUES (?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             task["id"],
@@ -481,6 +722,11 @@ def _save_compare_result(conn, task, a_file, b_file, a_doc, b_doc, result: dict[
             summary["keyword_hit_count"],
             summary["matched_sentence_count"],
             summary["matched_paragraph_count"],
+            summary.get("raw_total_similarity"),
+            summary.get("boilerplate_similarity", 0),
+            summary.get("boilerplate_match_count", 0),
+            summary.get("reference_char_ratio", 0),
+            summary.get("adjusted_char_total"),
             now_iso(),
             now_iso(),
         ),
@@ -499,9 +745,9 @@ def _save_compare_result(conn, task, a_file, b_file, a_doc, b_doc, result: dict[
             """
             INSERT INTO matched_segments (
               compare_result_id, match_type, similarity, a_text, b_text, a_position_json,
-              b_position_json, a_char_count, is_preview, created_at
+              b_position_json, a_char_count, is_preview, is_boilerplate, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 compare_result_id,
@@ -513,6 +759,7 @@ def _save_compare_result(conn, task, a_file, b_file, a_doc, b_doc, result: dict[
                 json.dumps(match["b_position"], ensure_ascii=False),
                 match["a_char_count"],
                 1 if index < task["preview_limit"] else 0,
+                1 if match.get("is_boilerplate") else 0,
                 now_iso(),
             ),
         )

@@ -1,5 +1,6 @@
 import json
 import re
+from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,20 @@ MIN_CONTINUOUS_EXACT_CHARS = 24
 MIN_CONTINUOUS_EXACT_BLOCKS = 2
 MAX_CONTINUOUS_EXACT_BLOCKS = 6
 
+# 段落匹配分档阈值：低于 MIN 不进入结果，达到 REWRITE 归为改写，达到 EXACT 归为完全一致。
+MATCH_MIN_SCORE = 0.62
+MATCH_REWRITE_SCORE = 0.82
+MATCH_EXACT_SCORE = 0.995
+
+# 招标文件剔除相关阈值，详见 build_reference_matcher / apply_reference_filter。
+REFERENCE_MIN_CHARS = 15
+REFERENCE_MIN_SCORE = 0.82
+REFERENCE_GRAM = 8
+REFERENCE_CANDIDATES = 20
+REFERENCE_SEPARATOR = "\u0001"
+REFERENCE_COVERAGE_MIN_CHARS = 30
+REFERENCE_COVERAGE_MIN = 0.80
+
 
 def compare_documents(
     a_file_id: int,
@@ -90,6 +105,135 @@ def compare_documents(
         "format_results": format_results,
         "metadata_results": metadata_results,
     }
+
+
+def build_reference_matcher(reference_doc: dict[str, Any]) -> dict[str, Any]:
+    """构建招标文件索引：全文检索串 + 8 字滑窗倒排 + 段落特征。
+
+    招标条款被标书改写（如“采购人”换成“甲方”）时，逐字包含校验会漏判，因此这里
+    用倒排表召回候选段落，再用与查重引擎一致的特征打分判定是否同源。
+    """
+    blocks = reference_doc.get("blocks", [])
+    norms = [_norm(block.get("text") or "") for block in blocks]
+    postings: dict[str, set[int]] = {}
+    for index, normalized in enumerate(norms):
+        if len(normalized) < REFERENCE_GRAM:
+            continue
+        for start in range(len(normalized) - REFERENCE_GRAM + 1):
+            postings.setdefault(normalized[start : start + REFERENCE_GRAM], set()).add(index)
+    return {
+        "joined": REFERENCE_SEPARATOR.join(norm for norm in norms if len(norm) >= 8),
+        "norms": norms,
+        "features": [_sentence_features(block.get("text") or "") for block in blocks],
+        "postings": postings,
+    }
+
+
+def _reference_coverage(normalized: str, matcher: dict[str, Any]) -> float:
+    """段落 8 字片段在招标文件倒排表中的命中比例。"""
+    grams = list(_ngrams(normalized, REFERENCE_GRAM))
+    if not grams:
+        return 0.0
+    postings = matcher["postings"]
+    hits = sum(1 for gram in grams if gram in postings)
+    return hits / len(grams)
+
+
+def _from_reference(text: str, matcher: dict[str, Any]) -> bool:
+    """判断一个 A 侧段落或匹配片段是否来自招标文件。"""
+    normalized = _norm(text or "")
+    if len(normalized) < REFERENCE_MIN_CHARS:
+        return False
+    if normalized in matcher["joined"]:
+        return True
+    # 标书常把招标文件里同一行表格合并成一段，招标文件则按单元格拆成多段，整段包含与
+    # 整段相似度都会漏判，但该段碎片几乎全部来自招标文件。
+    if (
+        len(normalized) >= REFERENCE_COVERAGE_MIN_CHARS
+        and _reference_coverage(normalized, matcher) >= REFERENCE_COVERAGE_MIN
+    ):
+        return True
+    votes: dict[int, float] = {}
+    postings = matcher["postings"]
+    for gram in _ngrams(normalized, REFERENCE_GRAM):
+        posting = postings.get(gram)
+        if not posting:
+            continue
+        weight = 1.0 / (1.0 + len(posting) / 20.0)
+        for index in posting:
+            votes[index] = votes.get(index, 0.0) + weight
+    if not votes:
+        return False
+    features = _sentence_features(text)
+    for index, _ in sorted(votes.items(), key=lambda item: item[1], reverse=True)[:REFERENCE_CANDIDATES]:
+        score, _ = _hybrid_similarity(features, matcher["features"][index])
+        if score >= REFERENCE_MIN_SCORE:
+            return True
+    return False
+
+
+def apply_reference_filter(
+    result: dict[str, Any],
+    matcher: dict[str, Any],
+    a_doc: dict[str, Any],
+) -> dict[str, Any]:
+    """剔除与招标文件重复的内容，把 result 的总相似度改为“自写内容重复率”。
+
+    - 分子：主标书命中片段若来自招标原文，标记 is_boilerplate，不计入重复字符；
+    - 分母：主标书中来自招标原文的段落，不计入自写字符总量；
+    - summary 保留原始口径（raw_*）与招标重复占比，便于结果页对照。
+    """
+    a_blocks = a_doc.get("blocks", [])
+    a_total = max(1, sum(len(_norm(block["text"])) for block in a_blocks))
+    reference_blocks: dict[str, bool] = {}
+    a_reference_chars = 0
+    for block in a_blocks:
+        from_reference = _from_reference(block["text"], matcher)
+        reference_blocks[block["block_id"]] = from_reference
+        if from_reference:
+            a_reference_chars += len(_norm(block["text"]))
+    a_reference_chars = min(a_reference_chars, a_total)
+    adjusted_base = max(1, a_total - a_reference_chars)
+
+    matches = result["matches"]
+    char_totals = {"exact": 0, "rewrite": 0, "semantic": 0}
+    boiler_totals = {"exact": 0, "rewrite": 0, "semantic": 0}
+    boiler_count = 0
+    for match in matches:
+        chars = len(_norm(match["a_text"]))
+        char_totals[match["match_type"]] += chars
+        is_boilerplate = reference_blocks.get(match["a_position"].get("block_id"), False) or _from_reference(
+            match["a_text"], matcher
+        )
+        match["is_boilerplate"] = is_boilerplate
+        if is_boilerplate:
+            boiler_totals[match["match_type"]] += chars
+            boiler_count += 1
+
+    matched_chars = sum(char_totals.values())
+    boiler_chars = sum(boiler_totals.values())
+    adjusted_chars = max(0, min(matched_chars - boiler_chars, adjusted_base))
+    summary = result["summary"]
+    adjusted_similarity = round(adjusted_chars / adjusted_base, 4)
+
+    summary.update(
+        {
+            "raw_total_similarity": summary["total_similarity"],
+            "raw_exact_similarity": summary["exact_similarity"],
+            "raw_rewrite_similarity": summary["rewrite_similarity"],
+            "raw_semantic_similarity": summary["semantic_similarity"],
+            "total_similarity": adjusted_similarity,
+            "exact_similarity": round(max(0, char_totals["exact"] - boiler_totals["exact"]) / adjusted_base, 4),
+            "rewrite_similarity": round(max(0, char_totals["rewrite"] - boiler_totals["rewrite"]) / adjusted_base, 4),
+            "semantic_similarity": round(max(0, char_totals["semantic"] - boiler_totals["semantic"]) / adjusted_base, 4),
+            "boilerplate_similarity": round(boiler_chars / a_total, 4),
+            "boilerplate_match_count": boiler_count,
+            "reference_char_ratio": round(a_reference_chars / a_total, 4),
+            "adjusted_char_total": adjusted_base,
+        }
+    )
+    result["reference_index_size"] = len(matcher["joined"])
+    return result
 
 
 def write_result_files(result: dict[str, Any], preview_path: Path, detail_path: Path) -> None:
@@ -175,35 +319,145 @@ def compare_metadata(a_metadata: dict[str, Any], b_metadata: dict[str, Any]) -> 
     return results
 
 
+def _length_bound(la: int, lb: int) -> float:
+    """SequenceMatcher 与二元组 Dice 的长度上界：2·min/(la+lb)。"""
+    return 2.0 * min(la, lb) / (la + lb) if la and lb else 0.0
+
+
+def _multiset_bound(a_counts: Counter, b_counts: Counter, la: int, lb: int) -> float:
+    """匹配字符数不超过两串字符多重集交集，据此给出 ratio 的严格上界。"""
+    if len(a_counts) > len(b_counts):
+        a_counts, b_counts = b_counts, a_counts
+    matched = 0
+    for char, count in a_counts.items():
+        other = b_counts.get(char)
+        if other:
+            matched += count if count < other else other
+    total = la + lb
+    return 2.0 * matched / total if total else 0.0
+
+
+def _pair_score(
+    a_features: dict[str, Any],
+    b_features: dict[str, Any],
+    matcher_norm: SequenceMatcher,
+    matcher_semantic: SequenceMatcher,
+) -> tuple[float, str]:
+    """带剪枝的混合相似度，返回值与 _hybrid_similarity 完全一致。
+
+    先用长度、二元组、词项和字符多重集算出各种分量的严格上界；上界低于比较门槛
+    0.62 的段落对不可能成为候选，直接跳过昂贵的 difflib 计算。
+    """
+    if a_features["norm"] == b_features["norm"]:
+        return 1.0, "normalized_exact"
+    gram_score = _dice(a_features["bigrams"], b_features["bigrams"])
+    semantic_gram_score = _dice(a_features["semantic_bigrams"], b_features["semantic_bigrams"])
+    term_score = _jaccard(a_features["terms"], b_features["terms"])
+    seq_bound = _length_bound(len(a_features["norm"]), len(b_features["norm"]))
+    sem_bound = _length_bound(len(a_features["semantic"]), len(b_features["semantic"]))
+    cheap_bound = max(
+        gram_score,
+        semantic_gram_score * 0.96,
+        seq_bound,
+        sem_bound * 0.96,
+        0.45 * seq_bound + 0.25 * gram_score + 0.30 * term_score,
+        0.48 * sem_bound + 0.32 * semantic_gram_score + 0.20 * term_score,
+    )
+    if cheap_bound < MATCH_MIN_SCORE:
+        return 0.0, "sequence"
+
+    seq_bound = _multiset_bound(
+        a_features["counts"], b_features["counts"], len(a_features["norm"]), len(b_features["norm"])
+    )
+    sem_bound = _multiset_bound(
+        a_features["semantic_counts"],
+        b_features["semantic_counts"],
+        len(a_features["semantic"]),
+        len(b_features["semantic"]),
+    )
+    tight_bound = max(
+        seq_bound,
+        gram_score,
+        semantic_gram_score * 0.96,
+        sem_bound * 0.96,
+        0.45 * seq_bound + 0.25 * gram_score + 0.30 * term_score,
+        0.48 * sem_bound + 0.32 * semantic_gram_score + 0.20 * term_score,
+    )
+    if tight_bound < MATCH_MIN_SCORE:
+        return 0.0, "sequence"
+
+    matcher_norm.set_seq1(a_features["norm"])
+    sequence_score = matcher_norm.ratio()
+    matcher_semantic.set_seq1(a_features["semantic"])
+    semantic_sequence = matcher_semantic.ratio()
+    score = max(
+        sequence_score,
+        gram_score,
+        semantic_sequence * 0.96,
+        semantic_gram_score * 0.96,
+        (sequence_score * 0.45 + gram_score * 0.25 + term_score * 0.30),
+        (semantic_sequence * 0.48 + semantic_gram_score * 0.32 + term_score * 0.20),
+    )
+    reason_scores = {
+        "sequence": sequence_score,
+        "ngram": gram_score,
+        "semantic_sequence": semantic_sequence,
+        "semantic_ngram": semantic_gram_score,
+        "term_overlap": term_score,
+    }
+    return min(1.0, score), max(reason_scores, key=reason_scores.get)
+
+
+def _with_counts(features: dict[str, Any]) -> dict[str, Any]:
+    """为特征补充字符多重集，供剪枝上界计算使用。"""
+    features["counts"] = Counter(features["norm"])
+    features["semantic_counts"] = Counter(features["semantic"])
+    return features
+
+
 def _match_sentences(a_blocks: list[dict[str, Any]], b_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     exact_matches, used_a, used_b = _match_exact_sequences(a_blocks, b_blocks)
     matches: list[dict[str, Any]] = list(exact_matches)
-    remaining_b = [
-        (_sentence_features(block["text"]), block)
-        for block in b_blocks
-        if block["block_id"] not in used_b
-    ]
+    remaining_b = []
+    for block in b_blocks:
+        if block["block_id"] in used_b:
+            continue
+        features = _with_counts(_sentence_features(block["text"]))
+        if len(features["norm"]) < 8:
+            continue
+        remaining_b.append(
+            (
+                features,
+                block,
+                SequenceMatcher(None, "", features["norm"]),
+                SequenceMatcher(None, "", features["semantic"]),
+            )
+        )
 
     for a_block in a_blocks:
         if a_block["block_id"] in used_a:
             continue
-        a_features = _sentence_features(a_block["text"])
+        a_features = _with_counts(_sentence_features(a_block["text"]))
         if len(a_features["norm"]) < 8:
             continue
         best_score = 0.0
         best_block = None
         best_reason = ""
-        for b_features, b_block in remaining_b:
-            if len(b_features["norm"]) < 8:
-                continue
-            score, reason = _hybrid_similarity(a_features, b_features)
+        for b_features, b_block, matcher_norm, matcher_semantic in remaining_b:
+            score, reason = _pair_score(a_features, b_features, matcher_norm, matcher_semantic)
             if score > best_score:
                 best_score = score
                 best_block = b_block
                 best_reason = reason
-        if best_block is None or best_score < 0.62:
+        if best_block is None or best_score < MATCH_MIN_SCORE:
             continue
-        match_type = "exact" if best_score >= 0.995 and a_features["norm"] == _sentence_features(best_block["text"])["norm"] else "rewrite" if best_score >= 0.82 else "semantic"
+        match_type = (
+            "exact"
+            if best_score >= MATCH_EXACT_SCORE and a_features["norm"] == _sentence_features(best_block["text"])["norm"]
+            else "rewrite"
+            if best_score >= MATCH_REWRITE_SCORE
+            else "semantic"
+        )
         matches.append(
             {
                 "match_type": match_type,

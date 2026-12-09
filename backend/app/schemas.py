@@ -19,6 +19,11 @@ class WxLoginRequest(BaseModel):
     code: str
 
 
+class TaskNosRequest(BaseModel):
+    """内部批量查询请求，task_nos 为 1 至 10 个任务号。"""
+    task_nos: list[str]
+
+
 class AdminLogin(BaseModel):
     username: str
     password: str

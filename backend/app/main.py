@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.routers import admin, orders, support, tasks
+from app.routers import admin, internal, orders, support, tasks
 from app.database import init_db
 from app.services.orders import close_recent_expired_alipay_offers
 
@@ -79,6 +79,7 @@ async def validation_exception_handler(request, exc: RequestValidationError):
 
 
 app.include_router(tasks.router, prefix="/api")
+app.include_router(internal.router, prefix="/api")
 app.include_router(orders.router, prefix="/api")
 app.include_router(support.router, prefix="/api")
 app.include_router(admin.router, prefix="/api/admin")

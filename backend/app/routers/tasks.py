@@ -25,9 +25,12 @@ async def create_task(
     keywords: str | None = Form(None),
     notify_openid: str | None = Form(None),
     notify_unionid: str | None = Form(None),
+    tender_files: list[UploadFile] | None = File(None),
 ):
     try:
-        return ok(await task_service.create_task(a_file, b_files, keywords, background_tasks, notify_openid, notify_unionid))
+        return ok(await task_service.create_task(
+            a_file, b_files, keywords, background_tasks, notify_openid, notify_unionid, tender_files
+        ))
     except ValueError as exc:
         code, message = _split_error(str(exc))
         raise fail(code, message)
@@ -186,6 +189,34 @@ def result_detail(
             limit=limit,
             match_offset=match_offset,
             keyword_offset=keyword_offset,
+        ))
+    except PermissionError:
+        raise fail("ORDER_NOT_PAID", "订单未支付", 402)
+    except ValueError:
+        raise fail("TASK_NOT_FOUND", "任务或结果不存在", 404)
+
+
+@router.get("/tasks/{task_no}/results/{compare_result_id}/evidence")
+def result_evidence(
+    task_no: str,
+    compare_result_id: int,
+    min_chars: int = Query(20, ge=0, le=500),
+    types: str | None = Query(None, description="逗号分隔的匹配类型：exact,rewrite,semantic"),
+    include_short: bool = Query(False),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    """获取聚合后的雷同证据，C 端继续受订单解锁控制。"""
+    try:
+        type_list = [t.strip() for t in (types or "").split(",") if t.strip()]
+        return ok(task_service.get_evidence(
+            task_no,
+            compare_result_id,
+            min_chars=min_chars,
+            types=type_list or None,
+            include_short=include_short,
+            offset=offset,
+            limit=limit,
         ))
     except PermissionError:
         raise fail("ORDER_NOT_PAID", "订单未支付", 402)

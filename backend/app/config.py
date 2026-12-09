@@ -1,12 +1,19 @@
 from pathlib import Path
 import os
 
+from dotenv import load_dotenv
+
+# 先加载 .env，再读取环境变量，保证本地 .env 配置生效。
+load_dotenv()
+
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data"
 STORAGE_DIR = BASE_DIR / "storage"
 DB_PATH = DATA_DIR / "bscc.sqlite3"
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///" + str(DB_PATH))
+# 内部服务间调用令牌，用于雷同检测等内部接口鉴权；为空时内部接口不可用。
+INTERNAL_TOKEN = os.getenv("BSCC_INTERNAL_TOKEN", "")
 
 DEFAULT_SETTINGS = {
     "price_per_b_file_cents": "1000",
